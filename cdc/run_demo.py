@@ -69,11 +69,14 @@ def describe(outputs: dict) -> dict:
     silver = outputs.get(SILVER_STEP.removesuffix(".py"), {})
     exit_value = silver.get("notebook_exit_value")
     after = silver["applied_watermark"](silver["history_df"]) if "history_df" in silver else silver.get("watermark")
-    conn = db.connect()
     try:
-        source_records = db.row_count(conn)
-    finally:
-        conn.close()
+        conn = db.connect()
+        try:
+            source_records = db.row_count(conn)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 – the source database may be the reason the run failed
+        source_records = None
     return {
         "changes_read": capture.get("events"),
         "watermark_before": None if silver.get("watermark") is None else str(silver["watermark"]),

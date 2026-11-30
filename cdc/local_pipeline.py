@@ -109,7 +109,10 @@ def run_pipeline_logged(spark, pipeline: str, steps: list, paths: dict, describe
     finally:
         finished = datetime.now(timezone.utc)
         ns = namespace(spark, **paths)
-        fields = describe(outputs)
+        try:
+            fields = describe(outputs)
+        except Exception as describe_error:  # noqa: BLE001 – the log row must be written even if a detail is missing
+            fields = {"error_message": error or f"run log details: {type(describe_error).__name__}: {describe_error}"}
         status = "FAILED" if failed_step else ("NOTHING_TO_DO" if fields.pop("nothing_to_do", False) else "SUCCEEDED")
         row = {
             "run_id": run_id, "pipeline": pipeline, "started_at": started.replace(tzinfo=None),

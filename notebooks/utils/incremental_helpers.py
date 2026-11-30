@@ -92,3 +92,29 @@ def write_watermark(pipeline: str, value: str) -> None:
         merge_delta_table(df, path, ["pipeline"])
     else:
         write_delta_table(df, path, num_files=1)
+
+
+# COMMAND ----------
+
+# MAGIC %md ## Expected Silver state from the source (checks)
+
+# COMMAND ----------
+
+
+def expected_from_source(source_df: DataFrame, lookup_df: DataFrame) -> tuple:
+    """
+    What Silver should hold after loading the whole source: (current state as (vehicle_id, row_hash) per listing,
+    number of versions). Every record is cleaned like Silver; a record makes a version when it is the first of its
+    listing or changed a business value. Used by 16_scd2_dq_checks and incremental/verify.py.
+    """
+    raw = source_df.withColumn("source_file_path", F.lit("source")).withColumn("_seq", F.struct("change_seq"))
+    cleaned = add_manufacturer(
+        clean_vehicle_listings(raw, INCREMENTAL_SOURCE_SYSTEM, "2026-12-31", carry_columns=["_seq"]), lookup_df
+    ).select("vehicle_id", F.col("_seq.change_seq").alias("change_seq"),
+             content_hash(SCD2_BUSINESS_COLUMNS).alias("row_hash"))
+    order = Window.partitionBy("vehicle_id").orderBy("change_seq")
+    flagged = cleaned.withColumn("_previous", F.lag("row_hash").over(order)).withColumn(
+        "_last", F.lead("change_seq").over(order).isNull()
+    )
+    versions = flagged.filter(F.col("_previous").isNull() | (F.col("_previous") != F.col("row_hash"))).count()
+    return flagged.filter("_last").select("vehicle_id", "row_hash"), versions

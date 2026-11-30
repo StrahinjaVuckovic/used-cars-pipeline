@@ -91,15 +91,86 @@ The table is read **pinned to its version at the start of the run** (`read_table
 and can run again after the MERGE. The first demo run caught this: every vehicle looked already known, so new
 listings were labelled U instead of I.
 
-## Gold: current state only (`15_gold_incremental_dim_vehicle`)
+## Gold: dim_vehicle and fact_listing_history (`15_gold_incremental_dim_vehicle`)
 
-`gold/incremental/dim_vehicle` = the current Silver versions, one row per vehicle:
-- the same business-ready attributes and key as the main `gold.dim_vehicle`, without `has_service_history`;
-- the Unknown member −1;
-- rebuilt on every run (`build_current_dim_vehicle`, shared with the CDC demo; diagram
-  [`scd2_gold_schema.dbml`](scd2_gold_schema.dbml)).
+Full rebuild from the Silver history on every run (`write_scd2_gold` in `notebooks/utils/scd2_helpers.py`, shared by
+both demo flows; diagram [`scd2_gold_schema.dbml`](scd2_gold_schema.dbml)). Mentor's decisions: the dimension holds
+the current state (2026-11-25), and the history of the measures goes into a fact table (2026-11-27).
 
-Questions over time (price history, how often a listing changed) are asked on the Silver history.
+- **`dim_vehicle`**:
+  - one row per vehicle with its **latest known state** (SCD Type 1);
+  - the same business-ready attributes and key as the main `gold.dim_vehicle` (without `has_service_history`);
+  - **`is_active`**: the vehicle exists in the source now. A sold vehicle (CDC) stays with `is_active = false`, so
+    its history rows still have a vehicle. The current state is `WHERE is_active`.
+- **`fact_listing_history`**: one row per Silver version, linked by `vehicle_key`:
+
+  | Column | Meaning |
+  |---|---|
+  | `listing_version_key` | the Silver version key |
+  | `vehicle_key` | the vehicle in `dim_vehicle` |
+  | `valid_from_date_key` | `yyyyMMdd`, the same keys as `gold.dim_date` |
+  | `valid_from`, `valid_to`, `is_current` | the validity period of that version |
+  | `change_op`, `change_seq` | the change that opened the version |
+  | `price`, `previous_price`, `price_change` | the price, the price of the previous version, and the difference (null for the first) |
+  | `currency`, `odometer`, `is_valid` | the other measures |
+
+  It answers:
+  - the price on a given day (`valid_from_date_key` / the validity period);
+  - the current price (`is_current`);
+  - how much and how often prices dropped (`price_change`).
+
+## Data quality rules (`16_scd2_dq_checks`)
+
+The last step of every run. The same rule engine and the same `silver/dq_results` table as the main pipeline
+(`documentation/data_quality.md`), with rules for these flows. All rules are errors with the metric = broken rows
+`<= 0`:
+
+| Table | Rule | Checks |
+|---|---|---|
+| Silver history | `duplicate_version_keys`, `several_current_versions`, `inconsistent_periods`, `overlapping_periods` | the SCD2 rules |
+| `dim_vehicle` | `active_vehicles_vs_silver_current` | active vehicles == current Silver versions |
+| `fact_listing_history` | `fact_rows_vs_silver_versions`, `facts_without_vehicle` | one row per version, every row has a vehicle |
+| watermarks | `watermarks_on_the_same_day` | `original_to_source` and `source_to_bronze` on the same day |
+| Bronze | `bronze_days_vs_source_days` | Bronze holds exactly the days of the source |
+| Silver history | `current_state_vs_source` | current Silver state == latest record of every listing in the source |
+
+The results are stored first; when an error rule failed, the notebook then stops the run.
+
+## Run log (`bronze/_control/pipeline_run_log`)
+
+The mentor asked for one row per pipeline run with the record counts of every layer, and a way to find out why a
+run failed. The runner (`run_pipeline_logged` in `cdc/local_pipeline.py`, functions in
+`notebooks/utils/run_log.py`) **always** appends the row after the steps, also when a step fails; the error is raised
+again afterwards.
+
+| Columns | Meaning |
+|---|---|
+| `run_id`, `pipeline`, `started_at`, `finished_at`, `duration_seconds` | which run, when, how long |
+| `status` | `SUCCEEDED`, `FAILED` or `NOTHING_TO_DO` (no new data) |
+| `failed_step`, `error_message` | the step that failed and its error (first 1,000 characters) |
+| `processed_day`, `watermark_before`, `watermark_after` | what the run processed |
+| `source_records`, `bronze_new_records`, `bronze_total_records` | records in the source and in Bronze |
+| `silver_versions`, `silver_current`, `new_versions`, `closed_versions` | Silver after the run, and what this run changed |
+| `gold_dim_rows`, `gold_active_vehicles`, `gold_fact_rows` | Gold after the run |
+| `dq_rules`, `dq_failed` | rules evaluated / failed for this `run_id` in `dq_results` |
+
+**Finding the cause of a failure.**
+1. The log row says **where** the run failed (`failed_step`) and the first line of the error.
+2. When the step is the DQ notebook, `dq_results` with the same `run_id` says **which rule** failed and with which
+   value:
+
+   ```sql
+   SELECT r.rule_name, r.metric_value, r.threshold, r.message
+   FROM run_log l JOIN dq_results r ON r.run_id = l.run_id
+   WHERE l.status = 'FAILED' AND r.status = 'FAIL';
+   ```
+
+The run log and `dq_results` stay two tables on purpose. One has one row per run (what the run did), the other one
+row per rule and run (whether the data are good); `run_id` connects them.
+
+**On Databricks** (main pipeline, not built: no credits):
+- the same row would come from a last Job task with "Run if: All done";
+- it would read the task states of the run (Jobs API / task values) and use `{{job.run_id}}` as `run_id`.
 
 ## File or database: which approach when
 
@@ -129,7 +200,7 @@ prints a formatted report:
 
 The technical output goes to `incremental_data/presentation.log`.
 
-The runner:
+The runner (every daily run: `12 → 13 → 14 → 15 → 16`, then one row in the run log):
 1. resets `incremental_data/`;
 2. builds the original file and the brand lookup;
 3. runs `12 → 13 → 14 → 15` once per day and checks every day (`incremental/verify.py`):
@@ -156,7 +227,16 @@ uploaded to `landing/IncrementalSource/original/`.
 - a repeated Bronze load after a crash;
 - a missing source.
 
-## Verified run (2026-11-25, full Fourth file)
+## Verified run (2026-11-27, `incremental.presentation`, full Fourth file)
+
+With the history fact, the DQ step and the run log: 5 days `SUCCEEDED` with 10/10 rules, the re-run without a new day
+`NOTHING_TO_DO`, the repeated Bronze load `SUCCEEDED` with 0 new versions. A run with a forced DQ failure is logged as
+`FAILED` with `failed_step = 16_scd2_dq_checks`, and `dq_results` with the same `run_id` names the rule
+(`fact_rows_vs_silver_versions`). Gold after day 5: 106,970 vehicles and 114,455 history rows. The example listing
+`1fed1f57e210` has 4 rows in `fact_listing_history`: 15,999 → 15,369 (−630) → 13,899 (−1,470) → 12,680 (−1,219). The
+report takes about 10 minutes (the DQ rule `current_state_vs_source` cleans the whole source every day).
+
+## Earlier verified run (2026-11-25, full Fourth file)
 
 | Day | Records loaded (new / changed) | Records in the source | Silver versions | Current vehicles | Seconds |
 |---|---|---|---|---|---|

@@ -219,14 +219,29 @@ def test_select_change_partitions(spark, lake):
 # ---------- Gold: SCD2 dimension and change facts ----------
 
 
-def test_gold_dimension_holds_only_the_current_state(spark, after_day_one):
-    """Mentor's decision: the history stays in Silver, Gold has one row per vehicle that exists now."""
+def test_gold_dimension_has_every_vehicle_with_its_latest_state(spark, after_day_one):
+    """One row per vehicle; the current state is WHERE is_active, a sold vehicle stays with is_active = false."""
     dim = gold(spark, after_day_one, "dim_vehicle").filter("vehicle_key <> -1").collect()
-    current = {r.vehicle_id[0]: r for r in dim}
-    assert sorted(current) == ["a", "b", "d"]          # c was sold
-    assert current["b"].condition == "Good"            # the latest attribute value
-    assert current["a"].manufacturer == "Ford"
-    assert len(dim) == len(current)                    # one row per vehicle, no versions
+    vehicles = {r.vehicle_id[0]: r for r in dim}
+    assert len(dim) == len(vehicles) == 4                                   # one row per vehicle, no versions
+    assert sorted(v for v, r in vehicles.items() if r.is_active) == ["a", "b", "d"]
+    assert vehicles["c"].is_active is False                                 # sold
+    assert vehicles["b"].condition == "Good"                                # the latest attribute value
+    assert vehicles["a"].manufacturer == "Ford"
+
+
+def test_gold_fact_holds_the_price_history_also_of_the_sold_vehicle(spark, after_day_one):
+    fact = gold(spark, after_day_one, "fact_listing_history")
+    dim = gold(spark, after_day_one, "dim_vehicle").select("vehicle_key", "vehicle_id")
+    rows = {}
+    for r in fact.join(dim, "vehicle_key").orderBy("change_seq").collect():
+        rows.setdefault(r.vehicle_id[0], []).append(r)
+    assert fact.count() == history(spark, after_day_one).count()            # one row per Silver version
+    assert [(r.price, r.price_change) for r in rows["a"]] == [
+        (Decimal("15000.00"), None), (Decimal("14000.00"), Decimal("-1000.00")), (Decimal("13000.00"), Decimal("-1000.00")),
+    ]
+    assert [r.is_current for r in rows["a"]] == [False, False, True]
+    assert len(rows["c"]) == 1 and rows["c"][0].is_current is False and rows["c"][0].valid_to == ts(40)
 
 
 def test_dimension_has_the_unknown_member(spark, after_day_one):
@@ -250,12 +265,15 @@ def test_two_changes_at_the_same_commit_time_get_their_own_versions(spark, lake)
     ]
     assert len({r.version_key for r in a}) == 3
     current = gold(spark, lake, "dim_vehicle").filter(F.col("vehicle_id") == IDS["a"]).collect()
-    assert [(r.condition, r.title_status) for r in current] == [("Good", "Rebuilt")]
+    assert [(r.condition, r.title_status, r.is_active) for r in current] == [("Good", "Rebuilt", True)]
 
 
 def test_gold_diagram_matches_the_code(spark, lake):
-    columns = local_pipeline.namespace(spark, **lake)["CURRENT_DIM_VEHICLE_COLUMNS"]
-    assert dbml_tables(GOLD_DBML_PATH) == {"dim_vehicle": columns}
+    namespace = local_pipeline.namespace(spark, **lake)
+    assert dbml_tables(GOLD_DBML_PATH) == {
+        "dim_vehicle": namespace["CURRENT_DIM_VEHICLE_COLUMNS"],
+        "fact_listing_history": namespace["LISTING_HISTORY_FACT_COLUMNS"],
+    }
 
 
 def test_source_table_columns_are_the_raw_listing_columns(spark, lake):

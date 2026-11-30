@@ -99,10 +99,16 @@ GOLD_COLUMNS = {
     ],
 }
 
-# dim_vehicle of the CDC demo and the incremental file load (documentation/cdc.md, incremental_load.md and
-# scd2_gold_schema.dbml): only the current state, the same columns as the main dim_vehicle without
-# has_service_history (those demos have no service book). Stored under gold/cdc/ and gold/incremental/.
-CURRENT_DIM_VEHICLE_COLUMNS = [c for c in GOLD_COLUMNS["dim_vehicle"] if c != "has_service_history"]
+# Gold of the CDC demo and the incremental file load (documentation/cdc.md, incremental_load.md and
+# scd2_gold_schema.dbml), stored under gold/cdc/ and gold/incremental/. dim_vehicle: one row per vehicle with its
+# latest known state (SCD Type 1), the same columns as the main dim_vehicle without has_service_history (those demos
+# have no service book) plus is_active (the vehicle exists in the source now; the current state is WHERE is_active).
+CURRENT_DIM_VEHICLE_COLUMNS = [*[c for c in GOLD_COLUMNS["dim_vehicle"] if c != "has_service_history"], "is_active"]
+# The price history of those demos: one row per Silver version (mentor, 2026-11-27).
+LISTING_HISTORY_FACT_COLUMNS = [
+    "listing_version_key", "vehicle_key", "valid_from_date_key", "valid_from", "valid_to", "is_current",
+    "change_op", "change_seq", "price", "previous_price", "price_change", "currency", "odometer", "is_valid",
+]
 
 # Reliability Score (documentation/reliability_score.md): 100 minus explainable penalties, clamped to 0-100.
 RELIABILITY_WEIGHTS = {

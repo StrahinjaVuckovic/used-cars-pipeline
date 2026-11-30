@@ -50,10 +50,13 @@ if not new_days:
     log.info("No record after the watermark: nothing to ingest")
     dbutils.notebook.exit("nothing to ingest")
 
+ingested_records = 0
 for day in new_days:
     day_df = new_df.filter(F.col("updated_at") == day)
     day_df.coalesce(1).write.mode("overwrite").json(bronze_day_path(day))
-    log.info(f"Bronze {bronze_day_path(day)}: {day_df.count()} records")
+    day_records = day_df.count()
+    ingested_records += day_records
+    log.info(f"Bronze {bronze_day_path(day)}: {day_records} records")
 
 write_watermark(SOURCE_TO_BRONZE, new_days[-1])
 log.info(f"Watermark {SOURCE_TO_BRONZE} = {new_days[-1]}")

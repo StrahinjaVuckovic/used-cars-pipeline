@@ -14,6 +14,7 @@ from pyspark.sql import functions as F
 
 from cdc import db, local_pipeline
 from incremental import prepare_original
+from incremental import run_demo
 from incremental.run_demo import STEPS
 
 DAYS = ["2026-11-01", "2026-11-02", "2026-11-03"]
@@ -104,10 +105,12 @@ def loaded(spark, tmp_path_factory):
     lake = make_lake(spark, tmp_path_factory.mktemp("incremental"), build())
     after = []
     for _ in DAYS:
-        exits = [run_step(spark, lake, step) for step in STEPS]
+        run = run_demo.run_logged_day(spark, lake)  # the four notebooks + the DQ rules + one run log row
+        exits = list(run_demo.exit_values(run).values())
         namespace = local_pipeline.namespace(spark, **lake)
         after.append({
             "exits": exits,
+            "log": run["row"],
             "watermarks": (namespace["read_watermark"]("original_to_source"), namespace["read_watermark"]("source_to_bronze")),
             "source_days": sorted(r.updated_at for r in namespace["read_records"](namespace["source_path"]())
                                   .select("updated_at").distinct().collect()),
@@ -121,7 +124,7 @@ def loaded(spark, tmp_path_factory):
 def test_every_run_moves_one_day_through_all_layers(loaded):
     _, after = loaded
     for number, state in enumerate(after, start=1):
-        assert state["exits"] == [None] * 4  # every step did its work
+        assert state["exits"] == [None] * 5  # every step did its work (4 notebooks + DQ)
         assert state["watermarks"] == (DAYS[number - 1], DAYS[number - 1])
         assert state["source_days"] == DAYS[:number] == state["bronze_days"]
 
@@ -157,6 +160,81 @@ def test_gold_has_one_current_row_per_vehicle(spark, loaded):
     assert dim.filter("vehicle_key <> -1").count() == 12
     assert dim.filter("vehicle_key <> -1").select("vehicle_id").distinct().count() == 12
     assert dim.filter("vehicle_key = -1").count() == 1
+
+
+def read_delta(spark, path):
+    return spark.read.format("delta").load(str(path))
+
+
+def test_gold_fact_holds_the_price_history(spark, loaded):
+    lake, after = loaded
+    fact = read_delta(spark, lake["gold"] / "incremental" / "fact_listing_history")
+    assert fact.count() == after[-1]["versions"]                       # one row per Silver version
+    changed = history(spark, lake).filter("change_op = 'U'").orderBy("change_seq").first().vehicle_id
+    rows = (fact.join(read_delta(spark, lake["gold"] / "incremental" / "dim_vehicle")
+                      .filter(F.col("vehicle_id") == changed).select("vehicle_key"), "vehicle_key")
+            .orderBy("change_seq").collect())
+    assert rows[0].previous_price is None and rows[0].price_change is None and rows[0].change_op == "I"
+    assert rows[1].previous_price == rows[0].price and rows[1].price_change == rows[1].price - rows[0].price < 0
+    assert [r.is_current for r in rows][-1] is True and sum(r.is_current for r in rows) == 1
+
+
+def test_dimension_marks_every_vehicle_active(spark, loaded):
+    lake, _ = loaded
+    dim = read_delta(spark, lake["gold"] / "incremental" / "dim_vehicle").filter("vehicle_key <> -1")
+    assert dim.count() == 12 and dim.filter("is_active").count() == 12  # no deletes in the file load
+
+
+def test_every_daily_run_writes_one_succeeded_row_with_the_layer_counts(spark, loaded):
+    lake, after = loaded
+    log = read_delta(spark, lake["bronze"] / "_control" / "pipeline_run_log").orderBy("started_at").collect()
+    assert [r.status for r in log] == ["SUCCEEDED"] * 3 and [r.processed_day for r in log] == DAYS
+    last = log[-1]
+    assert (last.watermark_before, last.watermark_after) == (DAYS[1], DAYS[2])
+    assert last.bronze_new_records == 4 + 4 and last.new_versions == 8 and last.closed_versions == 4
+    assert (last.source_records, last.bronze_total_records) == (18, 18)
+    assert (last.silver_versions, last.silver_current, last.gold_dim_rows, last.gold_fact_rows) == (18, 12, 12, 18)
+    assert (last.dq_rules, last.dq_failed) == (10, 0) and last.failed_step is None
+
+
+def test_dq_results_share_the_run_id_of_the_log(spark, loaded):
+    lake, after = loaded
+    results = read_delta(spark, lake["silver"] / "dq_results").filter(F.col("run_id") == after[-1]["log"]["run_id"])
+    assert results.count() == 10 and results.filter("status = 'PASS'").count() == 10
+
+
+def copy_lake(loaded, tmp_path) -> dict:
+    return {name: Path(shutil.copytree(path, tmp_path / name)) for name, path in loaded[0].items()}
+
+
+def test_rerun_without_a_new_day_is_logged_as_nothing_to_do(spark, loaded, tmp_path):
+    lake = copy_lake(loaded, tmp_path)
+    run = run_demo.run_logged_day(spark, lake)
+    assert run["row"]["status"] == "NOTHING_TO_DO" and run["row"]["new_versions"] == 0
+
+
+def test_failed_dq_rule_is_logged_with_the_step_and_found_in_dq_results(spark, loaded, tmp_path):
+    """Mentor's idea: the run log says which step failed, dq_results (same run_id) which rule and why."""
+    lake = copy_lake(loaded, tmp_path)
+    with pytest.raises(AssertionError, match="fact_rows_vs_silver_versions"):
+        run_demo.run_logged_day(spark, lake, dq_overrides={"fact_rows_vs_silver_versions": -1})
+    failed = read_delta(spark, lake["bronze"] / "_control" / "pipeline_run_log").filter("status = 'FAILED'").collect()
+    assert len(failed) == 1 and failed[0].failed_step == "16_scd2_dq_checks"
+    assert "data quality error rule(s) failed" in failed[0].error_message and failed[0].dq_failed == 1
+    rule = read_delta(spark, lake["silver"] / "dq_results").filter(
+        (F.col("run_id") == failed[0].run_id) & (F.col("status") == "FAIL")
+    ).collect()
+    assert [r.rule_name for r in rule] == ["fact_rows_vs_silver_versions"]
+
+
+def test_failing_step_is_logged_before_the_error_is_raised(spark, tmp_path):
+    lake = make_lake(spark, tmp_path, build())
+    shutil.rmtree(lake["landing"] / "IncrementalSource" / "original")  # the extract step cannot read the original
+    with pytest.raises(Exception):
+        run_demo.run_logged_day(spark, lake)
+    row = read_delta(spark, lake["bronze"] / "_control" / "pipeline_run_log").first()
+    assert (row.status, row.failed_step) == ("FAILED", "12_incremental_extract_source")
+    assert row.error_message and row.silver_versions is None  # nothing in Silver yet
 
 
 def test_rerun_without_a_new_day_changes_nothing(spark, loaded, tmp_path):

@@ -7,7 +7,8 @@ points the storage paths to cdc_data/ instead of ADLS. The notebooks run unchang
 import os
 import shutil
 import sys
-from datetime import date
+import uuid
+from datetime import date, datetime, timezone
 
 from cdc import settings
 
@@ -20,6 +21,8 @@ UTILS = [
     "utils/scd2_helpers.py",
     "utils/cdc_helpers.py",
     "utils/incremental_helpers.py",
+    "utils/dq_checks.py",
+    "utils/run_log.py",
 ]
 
 
@@ -74,8 +77,47 @@ def build_brand_lookup(spark, bronze=settings.BRONZE_DIR, silver=settings.SILVER
     run(spark, "02_silver_brand_lookup.py", bronze=bronze, silver=silver)
 
 
-def run_pipeline(spark, **paths) -> dict:
-    """Silver (apply the new changes) and Gold (rebuild), as one daily run would."""
-    silver_ns = run(spark, "10_silver_listing_changes.py", **paths)
-    run(spark, "11_gold_cdc_vehicle_history.py", **paths)
-    return {"silver_exit": silver_ns.get("notebook_exit_value")}
+NOTHING_EXITS = ("nothing to extract", "nothing to ingest", "nothing to apply")
+
+
+def notebook_step(spark, notebook: str, paths: dict, widgets: dict = None):
+    """A pipeline step that runs one notebook; it gets the run_id (used by the DQ notebook)."""
+    def step(run_id: str) -> dict:
+        return run(spark, notebook, {"run_id": run_id, **(widgets or {})}, **paths)
+    step.__name__ = notebook.removesuffix(".py")
+    return step
+
+
+def run_pipeline_logged(spark, pipeline: str, steps: list, paths: dict, describe) -> dict:
+    """
+    Run the steps of one pipeline run in order and ALWAYS append one row to the run log
+    (bronze/_control/pipeline_run_log), also when a step fails; the error is raised again afterwards.
+
+    `steps`: callables step(run_id) -> dict (a notebook namespace or the reader's result). `describe(outputs)`
+    turns the outputs of the steps that ran into the pipeline-specific log fields (processed day, watermarks, new
+    versions, ...) and returns `nothing_to_do` = True when the run found no new data.
+    """
+    run_id = str(uuid.uuid4())
+    started = datetime.now(timezone.utc)
+    outputs, failed_step, error = {}, None, None
+    try:
+        for step in steps:
+            outputs[step.__name__] = step(run_id) or {}
+    except Exception as exc:
+        failed_step, error = step.__name__, f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        finished = datetime.now(timezone.utc)
+        ns = namespace(spark, **paths)
+        fields = describe(outputs)
+        status = "FAILED" if failed_step else ("NOTHING_TO_DO" if fields.pop("nothing_to_do", False) else "SUCCEEDED")
+        row = {
+            "run_id": run_id, "pipeline": pipeline, "started_at": started.replace(tzinfo=None),
+            "finished_at": finished.replace(tzinfo=None),
+            "duration_seconds": round((finished - started).total_seconds(), 1),
+            "status": status, "failed_step": failed_step, "error_message": error,
+            **ns["layer_counts"](pipeline), **ns["dq_counts"](run_id),
+            **{k: v for k, v in fields.items() if v is not None},
+        }
+        ns["append_run_log"](row)
+    return {"run_id": run_id, "outputs": outputs, "row": row}

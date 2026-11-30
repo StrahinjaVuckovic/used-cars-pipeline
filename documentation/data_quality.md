@@ -131,6 +131,17 @@ Warnings do not fail the run and send no e-mail; they are in `silver.dq_results`
 credits): the test is the negative run with `threshold_overrides`. A daily summary or a Teams message with the
 failed rules in the message itself would read `silver.dq_results` (e.g. from a Logic App) – a possible next step.
 
+## Demo flows: incremental file load and CDC (`16_scd2_dq_checks`)
+
+The two local demo flows use the same engine (`utils/dq_checks.py`) and the same `dq_results` format, with their own
+rules:
+- the SCD2 rules of the Silver history;
+- the Gold dimension and history fact against Silver;
+- for the file load, also watermarks, Bronze days and the current state against the source.
+
+Details: [`incremental_load.md`](incremental_load.md). Every result row has the `run_id` of the run, which is also the
+key of the run log (`bronze/_control/pipeline_run_log`): a `FAILED` run in the log leads to the rule that failed here.
+
 ## Adding or changing a rule
 
 Add one `dq_rule(table, rule, severity, description, metric, operator, threshold, unit)` to the `RULES` list in

@@ -65,9 +65,12 @@ verified distribution are in [`documentation/reliability_score.md`](documentatio
 
 ## Incremental loads and SCD Type 2 history (local demos)
 
-Two ways to load only what is new, depending on the source. Both fill the same Silver history: every version of a
-listing with `valid_from` / `valid_to` / `is_current`. They also share the same Gold dimension, which holds only
-the current state (`notebooks/utils/scd2_helpers.py`).
+Two ways to load only what is new, depending on the source. Both share the same model
+(`notebooks/utils/scd2_helpers.py`):
+- Silver history: every version of a listing with `valid_from` / `valid_to` / `is_current`;
+- Gold: `dim_vehicle` (latest state, `is_active`) and `fact_listing_history` (the price history);
+- data quality rules at the end of every run (`16_scd2_dq_checks`, results in `dq_results`);
+- a run log with one row per run (status, failed step, records per layer), linked to the DQ results by `run_id`.
 
 - **Incremental file load** ([`documentation/incremental_load.md`](documentation/incremental_load.md)):
   - the Fourth file is split into five days, with new listings and changed versions of earlier ones;
@@ -107,7 +110,8 @@ notebooks/              Databricks notebooks (source format), numbered in execut
                         exchange rates (incremental MERGE), priced view, data quality checks (gate before Gold)
   07_… – 09_…           Gold: dimensions, facts, Unity Catalog views, Reliability Score
   10_… – 11_…           CDC demo: Silver version history (SCD2) and the current-state Gold dimension
-  12_… – 15_…           incremental file load: original → source → Bronze (watermarks), Silver SCD2, Gold current
+  12_… – 16_…           incremental file load: original → source → Bronze (watermarks), Silver SCD2, Gold,
+                        DQ rules of both demo flows
   utils/                shared helpers (cleaning, data quality, Delta writes, Gold keys and weights)
   profiling/            read-only profiling notebooks behind the cleaning rules and the score
 orchestration/          Databricks Job definitions (YAML, "View as code" format)

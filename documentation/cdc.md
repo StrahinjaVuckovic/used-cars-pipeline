@@ -37,7 +37,8 @@ cdc/simulate_changes ─► PostgreSQL 16 (Docker, wal_level=logical, table list
   DELETE = sold)               cdc/cdc_reader ── replication slot + wal2json ──► bronze/ListingChanges/ingestion_date=…/*.json
                                                                                      │
                        notebooks/10_silver_listing_changes ──► silver/vehicle_listings_cdc   (every version, SCD2 columns)
-                       notebooks/11_gold_cdc_vehicle_history ─► gold/cdc/dim_vehicle         (current state only)
+                       notebooks/11_gold_cdc_vehicle_history ─► gold/cdc/dim_vehicle + gold/cdc/fact_listing_history
+                       notebooks/16_scd2_dq_checks          ─► silver/dq_results       + one row in the run log
 ```
 
 The PostgreSQL database plays the **source system** (the platform's operational database), not our storage.
@@ -123,27 +124,83 @@ Steps of one run:
    - `valid_to` empty exactly when the version is current;
    - no overlapping periods.
 
-## Gold: current state only (`11_gold_cdc_vehicle_history`)
+## Gold: dim_vehicle and fact_listing_history (`11_gold_cdc_vehicle_history`)
 
-**Mentor's decision (2026-11-25):**
-- Silver keeps the history (`valid_from`, `valid_to`, `is_current`);
-- Gold holds **only the current state**.
+Full rebuild from the Silver history on every run (`write_scd2_gold` in `notebooks/utils/scd2_helpers.py`, shared by
+both demo flows; diagram [`scd2_gold_schema.dbml`](scd2_gold_schema.dbml)). Mentor's decisions: the dimension holds
+the current state (2026-11-25), and the history of the measures goes into a fact table (2026-11-27).
 
-`gold/cdc/dim_vehicle` = the current Silver versions (`WHERE is_current`), one row per vehicle that exists in the
-source now:
-- the same business-ready attributes as the main `gold.dim_vehicle` (`vehicle_attributes()` in `gold_helpers`);
-- the same key `vehicle_key = xxhash64(vehicle_id)` and the Unknown member −1;
-- no `has_service_history`, because the demo has no service book.
+- **`dim_vehicle`**:
+  - one row per vehicle with its **latest known state** (SCD Type 1);
+  - the same business-ready attributes and key as the main `gold.dim_vehicle` (without `has_service_history`);
+  - **`is_active`**: the vehicle exists in the source now. A sold vehicle (CDC) stays with `is_active = false`, so
+    its history rows still have a vehicle. The current state is `WHERE is_active`.
+- **`fact_listing_history`**: one row per Silver version, linked by `vehicle_key`:
 
-It is rebuilt on every run (SCD Type 1 in Gold), and a sold listing simply disappears from it.
-Diagram: [`scd2_gold_schema.dbml`](scd2_gold_schema.dbml).
+  | Column | Meaning |
+  |---|---|
+  | `listing_version_key` | the Silver version key |
+  | `vehicle_key` | the vehicle in `dim_vehicle` |
+  | `valid_from_date_key` | `yyyyMMdd`, the same keys as `gold.dim_date` |
+  | `valid_from`, `valid_to`, `is_current` | the validity period of that version |
+  | `change_op`, `change_seq` | the change that opened the version |
+  | `price`, `previous_price`, `price_change` | the price, the price of the previous version, and the difference (null for the first) |
+  | `currency`, `odometer`, `is_valid` | the other measures |
 
-**What this means for analysts:** questions over time go to the Silver history, e.g. the price of a listing on a
-given day, how often prices dropped, or when a listing disappeared. Gold answers "how is it now".
+  It answers:
+  - the price on a given day (`valid_from_date_key` / the validity period);
+  - the current price (`is_current`);
+  - how much and how often prices dropped (`price_change`).
 
-*Earlier version (2026-11-24/25), replaced by the decision above:* Gold had an SCD2 `dim_vehicle` with version keys
-and a `fact_listing_event` with every change. It was removed to keep Gold simple and the same as the main star
-schema.
+## Data quality rules (`16_scd2_dq_checks`)
+
+The last step of every run. The same rule engine and the same `silver/dq_results` table as the main pipeline
+([`data_quality.md`](data_quality.md)), with rules for these flows. All rules are errors with the metric = broken rows
+`<= 0`:
+
+| Table | Rule | Checks |
+|---|---|---|
+| Silver history | `duplicate_version_keys`, `several_current_versions`, `inconsistent_periods`, `overlapping_periods` | the SCD2 rules |
+| `dim_vehicle` | `active_vehicles_vs_silver_current` | active vehicles == current Silver versions |
+| `fact_listing_history` | `fact_rows_vs_silver_versions`, `facts_without_vehicle` | one row per version, every row has a vehicle |
+
+The results are stored first; when an error rule failed, the notebook then stops the run.
+
+## Run log (`bronze/_control/pipeline_run_log`)
+
+The mentor asked for one row per pipeline run with the record counts of every layer, and a way to find out why a
+run failed. The runner (`run_pipeline_logged` in `cdc/local_pipeline.py`, functions in
+`notebooks/utils/run_log.py`) **always** appends the row after the steps, also when a step fails; the error is raised
+again afterwards.
+
+| Columns | Meaning |
+|---|---|
+| `run_id`, `pipeline`, `started_at`, `finished_at`, `duration_seconds` | which run, when, how long |
+| `status` | `SUCCEEDED`, `FAILED` or `NOTHING_TO_DO` (no new data) |
+| `failed_step`, `error_message` | the step that failed and its error (first 1,000 characters) |
+| `changes_read`, `watermark_before`, `watermark_after` (the Silver watermark = highest applied LSN) | what the run processed |
+| `source_records`, `bronze_new_records`, `bronze_total_records` | records in the source and in Bronze |
+| `silver_versions`, `silver_current`, `new_versions`, `closed_versions` | Silver after the run, and what this run changed |
+| `gold_dim_rows`, `gold_active_vehicles`, `gold_fact_rows` | Gold after the run |
+| `dq_rules`, `dq_failed` | rules evaluated / failed for this `run_id` in `dq_results` |
+
+**Finding the cause of a failure.**
+1. The log row says **where** the run failed (`failed_step`) and the first line of the error.
+2. When the step is the DQ notebook, `dq_results` with the same `run_id` says **which rule** failed and with which
+   value:
+
+   ```sql
+   SELECT r.rule_name, r.metric_value, r.threshold, r.message
+   FROM run_log l JOIN dq_results r ON r.run_id = l.run_id
+   WHERE l.status = 'FAILED' AND r.status = 'FAIL';
+   ```
+
+The run log and `dq_results` stay two tables on purpose. One has one row per run (what the run did), the other one
+row per rule and run (whether the data are good); `run_id` connects them.
+
+**On Databricks** (main pipeline, not built: no credits):
+- the same row would come from a last Job task with "Run if: All done";
+- it would read the task states of the run (Jobs API / task values) and use `{{job.run_id}}` as `run_id`.
 
 ## How to run
 
@@ -179,7 +236,15 @@ are in Bronze.
 - The end-to-end test against PostgreSQL is opt-in, because it resets the demo database:
   `CDC_INTEGRATION=1 .venv/bin/python -m pytest -m cdc_integration`.
 
-## Verified run (2026-11-24, `run_demo --days 3 --crash-test`)
+## Verified run (2026-11-27, `cdc.presentation`)
+
+With the history fact, the DQ step and the run log, every run was `SUCCEEDED` with 7/7 rules, including both runs of
+the crash test (the second one with 0 new versions). The forced DQ failure is logged as `FAILED`
+(`16_scd2_dq_checks`), and `dq_results` names the rule. After day 3, Gold has 16,969 vehicles: 16,484 active and 485
+sold with `is_active = false`. There are 18,948 history rows. The sold example `008f39e03ac1` keeps its 3 prices in
+`fact_listing_history`.
+
+## Earlier verified run (2026-11-24, `run_demo --days 3 --crash-test`)
 
 After every day, `cdc/verify.py` checked:
 - the **current Silver state equals the PostgreSQL table** row by row, after the same cleaning;

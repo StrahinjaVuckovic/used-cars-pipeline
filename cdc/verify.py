@@ -4,8 +4,9 @@ End-to-end check of the CDC demo after a run: the lakehouse must hold exactly th
 - Silver: the current versions (`WHERE is_current`) equal the PostgreSQL table, row by row, after the same
   cleaning (same ids, same hash of the business columns); the SCD2 rules hold (one current version per listing,
   no overlapping periods).
-- Gold: dim_vehicle holds exactly the current Silver versions (one row per vehicle); every listing the simulator
-  deleted has no current version in Silver.
+- Gold: the active dim_vehicle rows are exactly the current Silver versions, a sold vehicle stays with
+  is_active = false, and fact_listing_history has one row per Silver version; every listing the simulator deleted has
+  no current version in Silver.
 """
 
 from datetime import date
@@ -48,20 +49,28 @@ def verify(spark, expected_sold: int, silver=settings.SILVER_DIR, gold=settings.
     )
 
     dim = ns["read_delta_table"](ns["cdc_gold_path"]("dim_vehicle", False)).filter("vehicle_key <> -1")
-    attributes = ["vehicle_id", *[c for c in ns["CURRENT_DIM_VEHICLE_COLUMNS"] if c not in ("vehicle_key", "vehicle_id")]]
+    active = dim.filter("is_active")
+    attributes = ["vehicle_id", *[c for c in ns["CURRENT_DIM_VEHICLE_COLUMNS"]
+                                  if c not in ("vehicle_key", "vehicle_id", "is_active")]]
     silver_attributes = history.filter("is_current").select("vehicle_id", *ns["vehicle_attributes"]()).select(*attributes)
-    differing = silver_attributes.exceptAll(dim.select(*attributes)).count() + dim.select(*attributes).exceptAll(silver_attributes).count()
-    assert differing == 0, f"dim_vehicle: {differing} rows differ from the current Silver versions"
+    differing = (silver_attributes.exceptAll(active.select(*attributes)).count()
+                 + active.select(*attributes).exceptAll(silver_attributes).count())
+    assert differing == 0, f"dim_vehicle: {differing} active rows differ from the current Silver versions"
+    fact = ns["read_delta_table"](ns["cdc_gold_path"]("fact_listing_history", False))
+    assert fact.count() == counts["versions"], "fact_listing_history does not have one row per Silver version"
 
     sold = history.join(history.filter("is_current").select("vehicle_id"), "vehicle_id", "left_anti") \
         .select("vehicle_id").distinct().count()
     assert sold == expected_sold, f"Silver: {sold} listings without a current version, the simulator deleted {expected_sold}"
+    inactive = dim.filter("NOT is_active").count()
+    assert inactive == expected_sold, f"dim_vehicle: {inactive} inactive vehicles, the simulator deleted {expected_sold}"
 
     result = {
         "source_listings": len(rows),
         "silver_versions": counts["versions"],
         "silver_current": counts["current_versions"],
-        "gold_current_vehicles": dim.count(),
+        "gold_current_vehicles": active.count(),
+        "gold_fact_rows": fact.count(),
         "sold_listings": sold,
     }
     print(f"Verified: Silver current state == PostgreSQL ({len(rows)} listings), SCD2 rules hold, Gold = current state")

@@ -15,8 +15,11 @@
 # MAGIC   for the incremental load); `valid_to_seq`: the change that closed the version;
 # MAGIC - `valid_from` / `valid_to` / `is_current`: the validity period; the current state is `WHERE is_current`.
 # MAGIC
-# MAGIC **Gold:** only the current state (mentor's decision): `dim_vehicle` = the current Silver versions, one row per
-# MAGIC vehicle, with the same business-ready attributes as the main `dim_vehicle`. The history stays in Silver.
+# MAGIC **Gold** (mentor's decisions, 2026-11-25 and 2026-11-27):
+# MAGIC - `dim_vehicle`: one row per vehicle with its latest known state (SCD Type 1), the same business-ready
+# MAGIC   attributes as the main `dim_vehicle`, plus `is_active` (exists in the source now);
+# MAGIC - `fact_listing_history`: one row per Silver version (price, odometer, `price_change`) – the history of the
+# MAGIC   measures, linked to the dimension by `vehicle_key`.
 
 # COMMAND ----------
 
@@ -142,24 +145,37 @@ def apply_versions(versions_df: DataFrame, path: str, table_exists: bool) -> tup
     return versions_df.count(), 0
 
 
+def scd2_violations(df: DataFrame) -> dict:
+    """Number of rows that break each SCD2 rule of the Silver history (all 0 when the history is correct)."""
+    order = Window.partitionBy("vehicle_id").orderBy("valid_from", "change_seq")
+    return {
+        "duplicate_version_keys": df.count() - df.select("version_key").distinct().count(),
+        "several_current_versions": df.filter("is_current").groupBy("vehicle_id").count().filter("count > 1").count(),
+        "inconsistent_periods": df.filter(
+            (F.col("is_current") != F.col("valid_to").isNull()) | (F.col("valid_to") < F.col("valid_from"))
+        ).count(),
+        "overlapping_periods": (
+            df.withColumn("_previous_current", F.lag("is_current").over(order))
+            .withColumn("_previous_to", F.lag("valid_to").over(order))
+            .filter(F.col("_previous_current") | (F.col("_previous_to") > F.col("valid_from")))
+            .count()
+        ),
+    }
+
+
+SCD2_VIOLATION_MESSAGES = {
+    "duplicate_version_keys": "duplicate version_key values",
+    "several_current_versions": "vehicles with more than one current version",
+    "inconsistent_periods": "versions with an inconsistent validity period",
+    "overlapping_periods": "versions overlap the previous version",
+}
+
+
 def check_scd2_versions(df: DataFrame, table_name: str) -> dict:
     """SCD2 rules of the Silver history; fails on the first broken rule. Returns a few counts for the log."""
     assert_columns(df, SCD2_SILVER_COLUMNS, table_name)
-    assert_unique(df, ["version_key"], table_name)
-    several_current = df.filter("is_current").groupBy("vehicle_id").count().filter("count > 1").count()
-    assert several_current == 0, f"{table_name}: {several_current} vehicles with more than one current version"
-    inconsistent = df.filter(
-        (F.col("is_current") != F.col("valid_to").isNull()) | (F.col("valid_to") < F.col("valid_from"))
-    ).count()
-    assert inconsistent == 0, f"{table_name}: {inconsistent} versions with an inconsistent validity period"
-    order = Window.partitionBy("vehicle_id").orderBy("valid_from", "change_seq")
-    overlapping = (
-        df.withColumn("_previous_current", F.lag("is_current").over(order))
-        .withColumn("_previous_to", F.lag("valid_to").over(order))
-        .filter(F.col("_previous_current") | (F.col("_previous_to") > F.col("valid_from")))
-        .count()
-    )
-    assert overlapping == 0, f"{table_name}: {overlapping} versions overlap the previous version"
+    for rule, broken in scd2_violations(df).items():
+        assert broken == 0, f"{table_name}: {broken} {SCD2_VIOLATION_MESSAGES[rule]}"
     counts = df.agg(
         F.count("*").alias("versions"),
         F.countDistinct("vehicle_id").alias("vehicles"),
@@ -170,32 +186,88 @@ def check_scd2_versions(df: DataFrame, table_name: str) -> dict:
 
 # COMMAND ----------
 
-# MAGIC %md ## Gold: current state only
+# MAGIC %md ## Gold: dim_vehicle (latest state) and fact_listing_history
 
 # COMMAND ----------
 
 
 def build_current_dim_vehicle(versions_df: DataFrame) -> DataFrame:
     """
-    dim_vehicle with only the current state: one row per vehicle that currently exists (`WHERE is_current`), with
-    the business-ready attributes of the main dim_vehicle, plus the Unknown member (-1). SCD Type 1 in Gold:
-    rebuilt from Silver on every run, the history stays in Silver.
+    dim_vehicle: one row per vehicle ever seen with its latest known state (SCD Type 1 in Gold, rebuilt from Silver
+    on every run) and the business-ready attributes of the main dim_vehicle, plus the Unknown member (-1).
+    `is_active` = the vehicle exists in the source now (it has a current Silver version); a sold vehicle stays with
+    is_active = false, so its rows in fact_listing_history still have a vehicle. Current state = WHERE is_active.
     """
-    dim = versions_df.filter("is_current").select(
-        surrogate_key("vehicle_id").alias("vehicle_key"),
-        "vehicle_id",
-        *vehicle_attributes(),
-    ).select(*CURRENT_DIM_VEHICLE_COLUMNS)
+    latest = Window.partitionBy("vehicle_id").orderBy(F.desc("change_seq"))
+    dim = (
+        versions_df.withColumn("_latest", F.row_number().over(latest) == 1).filter("_latest")
+        .select(
+            surrogate_key("vehicle_id").alias("vehicle_key"),
+            "vehicle_id",
+            *vehicle_attributes(),
+            F.col("is_current").alias("is_active"),
+        )
+        .select(*CURRENT_DIM_VEHICLE_COLUMNS)
+    )
     return with_unknown_member(
-        dim, "vehicle_key", {"vehicle_id": None, "vin": None, "listing_url": None, "manufacturer_source": "unknown"}
+        dim, "vehicle_key",
+        {"vehicle_id": None, "vin": None, "listing_url": None, "manufacturer_source": "unknown", "is_active": False},
     )
 
 
 def check_current_dim_vehicle(dim_df: DataFrame, versions_df: DataFrame, table_name: str) -> int:
-    """Documented columns, one row per current vehicle (+ Unknown), unique keys. Returns the number of vehicles."""
+    """Documented columns, unique keys, one row per vehicle, active rows == current Silver versions.
+    Returns the number of active vehicles."""
     assert_columns(dim_df, CURRENT_DIM_VEHICLE_COLUMNS, table_name)
     assert_unique(dim_df, ["vehicle_key"], table_name)
-    current = versions_df.filter("is_current").count()
-    rows = dim_df.filter(F.col("vehicle_key") != UNKNOWN_KEY).count()
-    assert rows == current, f"{table_name}: {rows} vehicles, Silver has {current} current versions"
+    vehicles = dim_df.filter(F.col("vehicle_key") != UNKNOWN_KEY)
+    expected = versions_df.select("vehicle_id").distinct().count()
+    assert vehicles.count() == expected, f"{table_name}: {vehicles.count()} vehicles, Silver has {expected}"
+    active, current = vehicles.filter("is_active").count(), versions_df.filter("is_current").count()
+    assert active == current, f"{table_name}: {active} active vehicles, Silver has {current} current versions"
+    return active
+
+
+def build_listing_history_fact(versions_df: DataFrame) -> DataFrame:
+    """
+    fact_listing_history: one row per Silver version of a listing (the price history in Gold), linked to
+    dim_vehicle by vehicle_key. `price_change` = price minus the price of the previous version of the same vehicle
+    (null for its first version).
+    """
+    order = Window.partitionBy("vehicle_id").orderBy("change_seq")
+    return (
+        versions_df.withColumn("previous_price", F.lag("price").over(order))
+        .select(
+            F.col("version_key").alias("listing_version_key"),
+            surrogate_key("vehicle_id").alias("vehicle_key"),
+            date_key(F.to_date("valid_from")).alias("valid_from_date_key"),
+            "valid_from", "valid_to", "is_current", "change_op", "change_seq",
+            "price", "previous_price",
+            (F.col("price") - F.col("previous_price")).alias("price_change"),
+            "currency", "odometer", "is_valid",
+        )
+    )
+
+
+def check_listing_history_fact(fact_df: DataFrame, dim_df: DataFrame, versions_df: DataFrame, table_name: str) -> int:
+    """Documented columns, one row per Silver version, unique keys, every vehicle in dim_vehicle. Returns the rows."""
+    assert_columns(fact_df, LISTING_HISTORY_FACT_COLUMNS, table_name)
+    assert_unique(fact_df, ["listing_version_key"], table_name)
+    rows, versions = fact_df.count(), versions_df.count()
+    assert rows == versions, f"{table_name}: {rows} rows, Silver has {versions} versions"
+    assert_foreign_key(fact_df, "vehicle_key", dim_df, "vehicle_key", table_name)
     return rows
+
+
+def write_scd2_gold(versions_df: DataFrame, gold_path_of, dev_mode: bool, log) -> dict:
+    """Build, check and overwrite dim_vehicle and fact_listing_history (shared by notebooks 11 and 15)."""
+    dim_df = build_current_dim_vehicle(versions_df).cache()
+    active = check_current_dim_vehicle(dim_df, versions_df, "dim_vehicle")
+    fact_df = build_listing_history_fact(versions_df).cache()
+    fact_rows = check_listing_history_fact(fact_df, dim_df, versions_df, "fact_listing_history")
+    for table_name, df in (("dim_vehicle", dim_df), ("fact_listing_history", fact_df)):
+        write_delta_table(df, gold_path_of(table_name, dev_mode), num_files=1)
+    dim_rows = dim_df.count() - 1
+    log.info(f"dim_vehicle: {dim_rows} vehicles ({active} active) -> {gold_path_of('dim_vehicle', dev_mode)}")
+    log.info(f"fact_listing_history: {fact_rows} rows -> {gold_path_of('fact_listing_history', dev_mode)}")
+    return {"dim_df": dim_df, "fact_df": fact_df, "vehicles": dim_rows, "active": active, "fact_rows": fact_rows}

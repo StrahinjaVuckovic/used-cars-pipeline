@@ -1,8 +1,8 @@
-// Gold dimension of the CDC demo (gold/cdc/) and the incremental file load (gold/incremental/): only the current
-// state, the history (valid_from / valid_to / is_current) stays in Silver (documentation/cdc.md,
+// Gold of the CDC demo (gold/cdc/) and the incremental file load (gold/incremental/) (documentation/cdc.md,
 // documentation/incremental_load.md). Paste into https://dbdiagram.io.
-// Column order = CURRENT_DIM_VEHICLE_COLUMNS in notebooks/utils/gold_helpers.py (tests/test_cdc_pipeline.py compares
-// them): the main gold.dim_vehicle without has_service_history (these demos have no service book).
+// Column order = CURRENT_DIM_VEHICLE_COLUMNS and LISTING_HISTORY_FACT_COLUMNS in notebooks/utils/gold_helpers.py
+// (tests/test_cdc_pipeline.py compares them). dim_vehicle = the main gold.dim_vehicle without has_service_history
+// (these demos have no service book) plus is_active.
 
 Table dim_vehicle {
   vehicle_key bigint [pk, note: 'xxhash64(vehicle_id), the same key as in the main gold.dim_vehicle; -1 = Unknown']
@@ -22,5 +22,24 @@ Table dim_vehicle {
   paint_color varchar
   title_status varchar
   listing_url varchar
-  Note: 'One row per vehicle that exists now (Silver WHERE is_current); SCD Type 1, rebuilt on every run'
+  is_active boolean [note: 'the vehicle exists in the source now; false = sold (CDC). Current state = WHERE is_active']
+  Note: 'One row per vehicle with its latest known state; SCD Type 1, rebuilt on every run'
+}
+
+Table fact_listing_history {
+  listing_version_key bigint [pk, note: 'the Silver version_key']
+  vehicle_key bigint [ref: > dim_vehicle.vehicle_key]
+  valid_from_date_key int [note: 'yyyyMMdd, the same keys as gold.dim_date']
+  valid_from timestamp
+  valid_to timestamp [note: 'null while the version is current']
+  is_current boolean
+  change_op varchar [note: 'R (snapshot) / I (new) / U (changed)']
+  change_seq bigint [note: 'order of the change: WAL position (CDC) or record number (file)']
+  price decimal(18,2)
+  previous_price decimal(18,2) [note: 'price of the previous version of the same vehicle; null for the first']
+  price_change decimal(19,2) [note: 'price - previous_price']
+  currency varchar
+  odometer int
+  is_valid boolean
+  Note: 'One row per Silver version: the price history of every listing (mentor, 2026-11-27)'
 }

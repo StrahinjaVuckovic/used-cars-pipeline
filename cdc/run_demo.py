@@ -1,8 +1,9 @@
 """
 The whole CDC demo, end to end (documentation/cdc.md):
 
-  day 0  load the source database (80 % of a sample), create the slot + initial snapshot, Silver, Gold, verify
-  day N  simulator changes the database -> reader lands the WAL changes in Bronze -> Silver MERGE -> Gold -> verify
+  day 0  load the source database (80 % of a sample), create the slot + initial snapshot, Silver, Gold, DQ, verify
+  day N  simulator changes the database -> reader lands the WAL changes in Bronze -> Silver MERGE -> Gold
+         (dim_vehicle + fact_listing_history) -> DQ rules -> one row in the run log -> verify
 
 With --crash-test the reader "dies" on the last day after writing the changes but before confirming them; the
 next read delivers the same changes again and Silver must not change (at-least-once + idempotent Silver).
@@ -39,17 +40,69 @@ def history_size(spark) -> int:
     return spark.read.format("delta").load(str(settings.SILVER_DIR / "vehicle_listings_cdc")).count()
 
 
+SILVER_STEP, GOLD_STEP, DQ_STEP = "10_silver_listing_changes.py", "11_gold_cdc_vehicle_history.py", "16_scd2_dq_checks.py"
+DEMO_PATHS = {"bronze": settings.BRONZE_DIR, "silver": settings.SILVER_DIR, "gold": settings.GOLD_DIR}
+
+
+def reader_step(crash_before_ack: bool = False, snapshot: bool = False):
+    """The capture step of a run: the initial snapshot (once) or reading the new changes from the WAL."""
+    def step(run_id: str) -> dict:
+        return cdc_reader.create_slot_and_snapshot() if snapshot else cdc_reader.read_changes(crash_before_ack=crash_before_ack)
+    step.__name__ = "cdc_snapshot" if snapshot else "cdc_reader"
+    return step
+
+
+def run_steps(spark, capture, dq_overrides: dict = None) -> list:
+    """Capture -> Silver -> Gold -> data quality rules."""
+    return [
+        capture,
+        local_pipeline.notebook_step(spark, SILVER_STEP, DEMO_PATHS),
+        local_pipeline.notebook_step(spark, GOLD_STEP, DEMO_PATHS),
+        local_pipeline.notebook_step(spark, DQ_STEP, DEMO_PATHS,
+                                     {"pipeline": "cdc", "threshold_overrides": json.dumps(dq_overrides or {})}),
+    ]
+
+
+def describe(outputs: dict) -> dict:
+    """The run log fields of a CDC run: changes read from the WAL, Silver watermark (LSN) before / after, versions."""
+    capture = outputs.get("cdc_reader") or outputs.get("cdc_snapshot") or {}
+    silver = outputs.get(SILVER_STEP.removesuffix(".py"), {})
+    exit_value = silver.get("notebook_exit_value")
+    after = silver["applied_watermark"](silver["history_df"]) if "history_df" in silver else silver.get("watermark")
+    conn = db.connect()
+    try:
+        source_records = db.row_count(conn)
+    finally:
+        conn.close()
+    return {
+        "changes_read": capture.get("events"),
+        "watermark_before": None if silver.get("watermark") is None else str(silver["watermark"]),
+        "watermark_after": None if after is None else str(after),
+        "source_records": source_records,
+        "bronze_new_records": capture.get("events"),
+        "new_versions": silver.get("inserted", 0 if exit_value else None),
+        "closed_versions": silver.get("closed", 0 if exit_value else None),
+        "nothing_to_do": capture.get("events") == 0 and exit_value == "nothing to apply",
+    }
+
+
+def logged_run(spark, capture, dq_overrides: dict = None) -> dict:
+    """One CDC run with its row in the run log (bronze/_control/pipeline_run_log)."""
+    return local_pipeline.run_pipeline_logged(spark, "cdc", run_steps(spark, capture, dq_overrides), DEMO_PATHS,
+                                              describe)
+
+
 def main(days: int, crash_test: bool, spark=None) -> list:
     own_session = spark is None
     ensure_database()
     reset_demo_folder()
     load_initial.main()
-    cdc_reader.create_slot_and_snapshot()
 
     spark = spark or local_pipeline.spark_session()
     local_pipeline.build_brand_lookup(spark)
     started = time.time()
-    local_pipeline.run_pipeline(spark)
+    first_run = logged_run(spark, reader_step(snapshot=True))
+    assert first_run["row"]["status"] == "SUCCEEDED", first_run["row"]
     report = [{"day": 0, "changes": 0, **verify.verify(spark, expected_sold=0),
                "seconds": round(time.time() - started, 1)}]
 
@@ -60,23 +113,21 @@ def main(days: int, crash_test: bool, spark=None) -> list:
         started = time.time()
         crash = None
         if crash_test and day == days:
-            first = cdc_reader.read_changes(crash_before_ack=True)
-            local_pipeline.run_pipeline(spark)
+            first = logged_run(spark, reader_step(crash_before_ack=True))
             versions_before = history_size(spark)
-            again = cdc_reader.read_changes()  # the same changes are delivered again
-            rerun = local_pipeline.run_pipeline(spark)
-            assert again["events"] == first["events"], "the unconfirmed changes were not delivered again"
-            assert rerun["silver_exit"] == "nothing to apply", "Silver applied a re-delivered change twice"
+            again = logged_run(spark, reader_step())  # the same changes are delivered again
+            assert again["row"]["changes_read"] == first["row"]["changes_read"], "the changes were not delivered again"
+            assert again["row"]["new_versions"] == 0, "Silver applied a re-delivered change twice"
             assert history_size(spark) == versions_before
-            crash = f"re-delivered {again['events']} changes, Silver unchanged"
-            read = first
+            crash = f"re-delivered {again['row']['changes_read']} changes, Silver unchanged"
+            read = first["row"]
         else:
-            read = cdc_reader.read_changes()
-            local_pipeline.run_pipeline(spark)
+            read = logged_run(spark, reader_step())["row"]
+        assert read["status"] == "SUCCEEDED" and read["dq_failed"] == 0, read
         repeat = cdc_reader.read_changes()  # nothing new: a second read must find no changes
         assert repeat["events"] == 0
         report.append({
-            "day": day, "changes": read["events"], **verify.verify(spark, expected_sold=sold_total),
+            "day": day, "changes": read["changes_read"], **verify.verify(spark, expected_sold=sold_total),
             "seconds": round(time.time() - started, 1), **({"crash_test": crash} if crash else {}),
         })
 

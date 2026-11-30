@@ -1,15 +1,15 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 11 – Gold: dim_vehicle, current state (CDC demo)
+# MAGIC # 11 – Gold: dim_vehicle and fact_listing_history (CDC demo)
 # MAGIC
-# MAGIC Builds the Gold dimension of the CDC demo (documentation/cdc.md) from the Silver history
-# MAGIC `silver/vehicle_listings_cdc`: **only the current state** (mentor's decision), one row per vehicle that exists
-# MAGIC in the source now, with the same business-ready attributes as the main `07_gold_dim_vehicle`. The history
-# MAGIC (`valid_from`, `valid_to`, `is_current`) stays in Silver; questions over time are asked there.
+# MAGIC Builds the Gold tables of the CDC demo (documentation/cdc.md) from the Silver history
+# MAGIC `silver/vehicle_listings_cdc`, as a full rebuild under `gold/cdc/` (`write_scd2_gold` in `utils/scd2_helpers`,
+# MAGIC shared with the incremental file load):
+# MAGIC - `dim_vehicle`: one row per vehicle with its latest state and the same business-ready attributes as the main
+# MAGIC   `07_gold_dim_vehicle`, plus `is_active` (false for a sold vehicle; the current state is `WHERE is_active`);
+# MAGIC - `fact_listing_history`: one row per Silver version with price, odometer and `price_change`.
 # MAGIC
-# MAGIC Full rebuild on every run, stored under `gold/cdc/` apart from the main star schema.
-# MAGIC
-# MAGIC **Widgets:** `dev_mode` (`true` reads `vehicle_listings_cdc_dev` and writes `dim_vehicle_dev`).
+# MAGIC **Widgets:** `dev_mode` (`true` reads `vehicle_listings_cdc_dev` and writes the `_dev` tables).
 
 # COMMAND ----------
 
@@ -45,13 +45,10 @@ log.info(f"dev_mode={DEV_MODE}")
 
 # COMMAND ----------
 
-versions_df = read_required_table(cdc_silver_path(DEV_MODE), "10_silver_listing_changes")
-dim_df = build_current_dim_vehicle(versions_df).cache()
-vehicles = check_current_dim_vehicle(dim_df, versions_df, "dim_vehicle")
-
-path = cdc_gold_path("dim_vehicle", DEV_MODE)
-write_delta_table(dim_df, path, num_files=1)
-log.info(f"Written {vehicles} current vehicles (+ Unknown) to {path}")
+versions_df = read_required_table(cdc_silver_path(DEV_MODE), "10_silver_listing_changes").cache()
+gold = write_scd2_gold(versions_df, cdc_gold_path, DEV_MODE, log)
+dim_df, fact_df = gold["dim_df"], gold["fact_df"]
+vehicles = gold["active"]
 
 # COMMAND ----------
 
@@ -64,4 +61,5 @@ display(dim_df.groupBy("manufacturer").count().orderBy(F.desc("count")).limit(10
 
 # COMMAND ----------
 
-_ = dim_df.unpersist()
+for cached in (versions_df, dim_df, fact_df):
+    _ = cached.unpersist()

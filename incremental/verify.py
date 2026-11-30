@@ -5,10 +5,9 @@ Check of the incremental file load after a day (documentation/incremental_load.m
 - Silver: the current versions equal the latest record of every listing in the source (same cleaning, same hash
   of the business columns); the number of versions equals the number of records that changed a business value;
   the SCD2 rules hold;
-- Gold: one row per current Silver version.
+- Gold: one active dim_vehicle row per current Silver version, one fact_listing_history row per Silver version.
 """
 
-from pyspark.sql import Window
 from pyspark.sql import functions as F
 
 from cdc import local_pipeline
@@ -18,23 +17,6 @@ from incremental import settings
 def demo_paths() -> dict:
     return {"landing": settings.LANDING_DIR, "bronze": settings.BRONZE_DIR, "silver": settings.SILVER_DIR,
             "gold": settings.GOLD_DIR}
-
-
-def expected_versions(ns: dict, source_df, lookup_df):
-    """(current state, number of versions) the source should give: clean every record, count business changes."""
-    raw = source_df.withColumn("source_file_path", F.lit("source")).withColumn("_seq", F.struct("change_seq"))
-    cleaned = ns["add_manufacturer"](
-        ns["clean_vehicle_listings"](raw, ns["INCREMENTAL_SOURCE_SYSTEM"], "2026-12-31", carry_columns=["_seq"]),
-        lookup_df,
-    ).select("vehicle_id", F.col("_seq.change_seq").alias("change_seq"),
-             ns["content_hash"](ns["SCD2_BUSINESS_COLUMNS"]).alias("row_hash"))
-    order = Window.partitionBy("vehicle_id").orderBy("change_seq")
-    flagged = cleaned.withColumn("_previous", F.lag("row_hash").over(order)).withColumn(
-        "_last", F.lead("change_seq").over(order).isNull()
-    )
-    versions = flagged.filter(F.col("_previous").isNull() | (F.col("_previous") != F.col("row_hash"))).count()
-    current = flagged.filter("_last").select("vehicle_id", "row_hash")
-    return current, versions
 
 
 def verify_day(spark, days_loaded: list, paths: dict = None) -> dict:
@@ -53,7 +35,7 @@ def verify_day(spark, days_loaded: list, paths: dict = None) -> dict:
     history = ns["read_delta_table"](ns["history_silver_path"](False))
     counts = ns["check_scd2_versions"](history, "vehicle_listings_history")
     lookup = ns["read_delta_table"](ns["brand_lookup_path"](False)).select("model_normalized", "manufacturer")
-    expected_current, expected_count = expected_versions(ns, source_df, lookup)
+    expected_current, expected_count = ns["expected_from_source"](source_df, lookup)
     current = history.filter("is_current").select("vehicle_id", "row_hash")
     differing = expected_current.exceptAll(current).count() + current.exceptAll(expected_current).count()
     assert differing == 0, f"Silver current state differs from the latest source records in {differing} rows"
@@ -62,11 +44,13 @@ def verify_day(spark, days_loaded: list, paths: dict = None) -> dict:
     assert inserts == counts["vehicles"], f"Silver: {inserts} first versions (I) for {counts['vehicles']} listings"
 
     dim = ns["read_delta_table"](ns["incremental_gold_path"]("dim_vehicle", False)).filter("vehicle_key <> -1")
-    assert dim.count() == counts["current_versions"], "Gold dim_vehicle is not the current Silver state"
+    assert dim.filter("is_active").count() == counts["current_versions"], "Gold active vehicles != current Silver"
+    fact = ns["read_delta_table"](ns["incremental_gold_path"]("fact_listing_history", False))
+    assert fact.count() == counts["versions"], "Gold fact_listing_history does not have one row per Silver version"
 
     source_records = source_df.count()
     day_records = source_df.filter(F.col("updated_at") == last_day).count()
     print(f"Verified {last_day}: watermarks, source and Bronze days, Silver current state == source, "
-          f"{counts['versions']} versions, Gold {dim.count()} current vehicles")
+          f"{counts['versions']} versions, Gold {dim.count()} vehicles and {fact.count()} history rows")
     return {"day": last_day, "records_loaded": day_records, "source_records": source_records,
             "silver_versions": counts["versions"], "current_vehicles": counts["current_versions"]}

@@ -115,8 +115,8 @@ def run_pipeline_logged(spark, pipeline: str, steps: list, paths: dict, describe
             fields = {"error_message": error or f"run log details: {type(describe_error).__name__}: {describe_error}"}
         status = "FAILED" if failed_step else ("NOTHING_TO_DO" if fields.pop("nothing_to_do", False) else "SUCCEEDED")
         row = {
-            "run_id": run_id, "pipeline": pipeline, "started_at": started.replace(tzinfo=None),
-            "finished_at": finished.replace(tzinfo=None),
+            "run_id": run_id, "pipeline": pipeline, "started_at": started,
+            "finished_at": finished,
             "duration_seconds": round((finished - started).total_seconds(), 1),
             "status": status, "failed_step": failed_step, "error_message": error,
             **ns["layer_counts"](pipeline), **ns["dq_counts"](run_id),

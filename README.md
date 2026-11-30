@@ -88,6 +88,8 @@ Two ways to load only what is new, depending on the source. Both share the same 
 
   Every day processed about 7 % of the rows a full load would read.
 
+The demo tables can be queried with SQL in DBeaver through DuckDB (`sql/duckdb_lakehouse_views.sql`, `sql/lakehouse_checks.sql`).
+
 ```bash
 .venv/bin/python -m incremental.run_demo                  # file load, 5 days
 .venv/bin/pip install -r cdc/requirements.txt             # CDC demo: PostgreSQL in Docker

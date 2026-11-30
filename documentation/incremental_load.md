@@ -183,6 +183,24 @@ row per rule and run (whether the data are good); `run_id` connects them.
 
 Both fill the same Silver SCD2 table model and the same current-only Gold dimension.
 
+## Looking at the tables with SQL (DBeaver + DuckDB)
+
+The Silver, Gold, run log and DQ tables of the demos are Delta tables on the disk, not in a database. DBeaver
+can query them through **DuckDB** (an embedded SQL engine that DBeaver supports and that reads Delta tables
+directly, no copy):
+1. create a DuckDB connection whose database is a file;
+2. run [`sql/duckdb_lakehouse_views.sql`](../sql/duckdb_lakehouse_views.sql) once. It creates the views
+   `cdc_*` and `inc_*` over the Delta folders. Use the Linux DBeaver inside WSL (WSLg): DuckDB on Windows cannot open Delta tables that live in WSL;
+3. use the queries in [`sql/lakehouse_checks.sql`](../sql/lakehouse_checks.sql), each with its expected values:
+   - the run log;
+   - DQ results by `run_id`;
+   - why a run failed;
+   - active and sold vehicles;
+   - the price history of an example listing;
+   - point in time.
+
+DuckDB is only a viewer: the pipeline does not use it.
+
 ## How to run
 
 ```bash

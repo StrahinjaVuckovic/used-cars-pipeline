@@ -1,5 +1,7 @@
 # Used Vehicle Data Pipeline (Azure, Medallion architecture)
 
+[![Tests](https://github.com/StrahinjaVuckovic/used-cars-pipeline/actions/workflows/tests.yml/badge.svg)](https://github.com/StrahinjaVuckovic/used-cars-pipeline/actions/workflows/tests.yml)
+
 A production-style data pipeline for used vehicle data built on Azure for the Vega IT Data Engineering Internship.
 Raw files from four listing source systems, a vehicle service book and a model-to-brand lookup, together with daily
 exchange rates from a public API, are moved through **Bronze → Silver → Gold** layers into a **star schema** for
@@ -99,6 +101,7 @@ The demo tables can be queried with SQL in DBeaver through DuckDB (`sql/duckdb_l
 ## Repository structure
 
 ```
+.github/workflows/      tests.yml: CI, the fast test set on every push to main
 adf/                    ADF pipelines, linked services, datasets and trigger (JSON exported from ADF Studio)
 cdc/                    CDC demo: PostgreSQL source (Docker), change simulator, WAL reader, local runner
 incremental/            incremental file load demo: original file in five days, local runner and checks
@@ -173,13 +176,24 @@ repository.
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install pyspark==4.1.4 delta-spark==4.1.0 pandas pytest
+.venv/bin/pip install -r requirements.txt   # pinned versions, the same as in CI
 .venv/bin/python -m pytest                          # fast set: everything except the tests marked slow
 .venv/bin/python -m pytest -m "slow or not slow"    # whole suite (~10 minutes)
 ```
 
 Tests marked `slow` are extra full pipeline runs whose notebooks a cheaper test already covers. The Silver of the
 sample is built once per run (`sample_silver` fixture) and shared by the Gold, data quality and view tests.
+
+## Continuous integration
+
+GitHub Actions (`.github/workflows/tests.yml`) runs the fast test set on every push to `main`, on pull requests and
+by hand (Actions tab → Tests → Run workflow): Ubuntu, Java 17, Python 3.14, the packages from `requirements.txt`,
+`python -m pytest`. The status is the badge at the top of this file and the check mark next to each commit.
+
+The source files in `data/` are not in the repository, so in CI the tests that need them are **skipped** (pytest
+prints the reason); the tests on synthetic data run there: the incremental file load, the CDC pipeline and
+simulator, the configuration and the pure helper functions. The whole suite with the data still runs locally before
+a commit. The workflow uses no secrets and does not touch Azure or Databricks.
 
 ## Open points
 

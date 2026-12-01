@@ -1,0 +1,7 @@
+# Python packages of the project (local tests and CI). The versions match Databricks Runtime 18 (Spark 4.1).
+# Java 17 is needed as well (PySpark runs on the JVM).
+pyspark==4.1.4
+delta-spark==4.1.0
+pandas==3.1.0
+pytest==9.2.0
+-r cdc/requirements.txt

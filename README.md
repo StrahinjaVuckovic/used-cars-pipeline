@@ -107,7 +107,7 @@ cdc/                    CDC demo: PostgreSQL source (Docker), change simulator, 
 incremental/            incremental file load demo: original file in five days, local runner and checks
 documentation/          silver_data_model.md, gold_data_model.md, gold_star_schema.dbml,
                         reliability_score.md, orchestration.md, data_quality.md, cdc.md, incremental_load.md,
-                        scd2_gold_schema.dbml
+                        scd2_gold_schema.dbml, cicd.md
 notebooks/              Databricks notebooks (source format), numbered in execution order
   00_config.py          storage access through the Key Vault-backed secret scope, paths, sources, logger
   01_…                  landing vs Bronze validation
@@ -194,6 +194,9 @@ The source files in `data/` are not in the repository, so in CI the tests that n
 prints the reason); the tests on synthetic data run there: the incremental file load, the CDC pipeline and
 simulator, the configuration and the pure helper functions. The whole suite with the data still runs locally before
 a commit. The workflow uses no secrets and does not touch Azure or Databricks.
+
+Branches, environments (dev/prod), Databricks Asset Bundles and how deployment (CD) would work:
+[`documentation/cicd.md`](documentation/cicd.md).
 
 ## Open points
 

@@ -1,0 +1,70 @@
+# Databricks Asset Bundle of the used cars pipeline: the Databricks Jobs as code, deployed with the Databricks CLI.
+#
+#   databricks auth login --host https://<workspace URL>    # once; the host is taken from this login, not kept here
+#   databricks bundle validate -t dev
+#   databricks bundle deploy -t dev                          # dev: own copies of the Jobs, "[dev <user>] <job>"
+#   databricks bundle run -t dev gold                        # start a Job of the dev target
+#   BUNDLE_VAR_alert_email=<address> databricks bundle deploy -t prod
+#
+# The Jobs are in resources/jobs/ (one file per Job). Both targets use the same Job definitions; they differ only in
+# the settings below. Before the first prod deploy the existing Jobs are bound to the bundle
+# (`databricks bundle deployment bind <job> <job id> -t prod`), so their IDs, which the ADF pipeline pl_daily_master
+# calls, stay the same. Details: documentation/cicd.md.
+
+bundle:
+  name: used_cars_pipeline
+  databricks_cli_version: ">= 1.28.0"
+
+include:
+  - resources/jobs/*.yml
+
+# Only the notebooks are needed on Databricks: everything else stays out of the upload
+# (files in .gitignore, such as data/ and .venv/, are never uploaded).
+sync:
+  exclude:
+    - docs/**
+    - CLAUDE.md
+    - cdc/**
+    - incremental/**
+    - tests/**
+    - sql/**
+    - adf/**
+    - src/**
+    - spark-warehouse/**
+
+variables:
+  cluster_id:
+    description: The all-purpose cluster the Job tasks run on, found by its name.
+    lookup:
+      cluster: used-cars-cluster
+  dev_mode:
+    description: '"true" = notebooks read samples and write *_dev tables; passed to every Job as the dev_mode parameter.'
+    default: "true"
+  alert_email:
+    description: Who gets the e-mail when the silver_dq Job fails (prod only); given at deploy time, never kept in git.
+
+targets:
+  dev:
+    # Development mode: every Job gets the prefix "[dev <user>]", runs as the deploying user, files go to the user's
+    # own workspace folder, so a dev deploy never touches the production Jobs.
+    mode: development
+    default: true
+    variables:
+      dev_mode: "true"
+      alert_email: not-used-in-dev
+
+  prod:
+    # The Jobs the ADF master pipeline starts every day: full data, real names, one shared copy of the files.
+    mode: production
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      dev_mode: "false"
+    # No run_as service principal and no permissions section: used-cars-cluster is a dedicated (single user) cluster
+    # that rejects other identities, and the Standard tier workspace has no Job access control (see cicd.md).
+    resources:
+      jobs:
+        silver_dq:
+          email_notifications:
+            on_failure:
+              - ${var.alert_email}

@@ -1,7 +1,8 @@
 # Databricks Job "silver_dq": table-level data quality checks of the Silver layer, the gate before Gold.
 #
-# Same format as the other Job definitions (Databricks Asset Bundle, "View as code" in the UI), with the notebook
-# path relative to this file instead of the personal workspace Git folder.
+# Part of the Databricks Asset Bundle (databricks.yml): `databricks bundle deploy -t dev|prod` creates or updates
+# this Job. Exported from the Databricks UI ("View as code"); the cluster id and the dev_mode default are bundle
+# variables, the notebook paths are relative to this file.
 #
 # Task graph:
 #   dq_checks (06_silver_dq_checks: rules on all Silver tables -> appends silver/dq_results, view silver.dq_results;
@@ -15,16 +16,13 @@ resources:
   jobs:
     silver_dq:
       name: silver_dq
-      # E-mail when the Job fails, i.e. when an error rule failed: the mail links to the run, whose error lists every
-      # failed rule. The real address is set in the Databricks UI; it is not kept in git.
-      email_notifications:
-        on_failure:
-          - <recipient e-mail address>
+      # E-mail when the Job fails (an error rule failed): only in prod, set by the prod target of databricks.yml
+      # from the variable alert_email (given at deploy time, not kept in git).
       tasks:
         - task_key: dq_checks
           notebook_task:
-            notebook_path: ../notebooks/06_silver_dq_checks
-          existing_cluster_id: 1102-161746-o0vfiwmq
+            notebook_path: ../../notebooks/06_silver_dq_checks
+          existing_cluster_id: ${var.cluster_id}
 
       # A run started while another is active waits in the queue instead of running in parallel.
       queue:
@@ -32,7 +30,7 @@ resources:
 
       parameters:
         - name: dev_mode
-          default: "false"
+          default: ${var.dev_mode}   # "true" in the dev target, "false" in prod
         - name: ingestion_date
           default: latest
         # JSON {"rule_name": threshold} to change thresholds for one run (negative tests); empty for daily runs.

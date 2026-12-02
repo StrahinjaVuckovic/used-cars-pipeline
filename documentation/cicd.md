@@ -9,7 +9,7 @@ CI/CD, branching, environments and Databricks Asset Bundles (DAB).
 | Part | Status |
 |---|---|
 | Automated tests (CI) | **Done:** GitHub Actions runs the fast test set on every push to `main` and on pull requests |
-| Databricks Asset Bundle (`databricks.yml`, dev/prod targets) | **Planned next step**; the Job definitions in `orchestration/` already use the bundle format |
+| Databricks Asset Bundle (`databricks.yml`, dev/prod targets) | **Done, not deployed yet:** the 5 Jobs as code in `resources/jobs/`, checked by `tests/test_bundle.py` (official schema + project rules) in CI; `validate`/`deploy` wait for a workspace with credits |
 | Automated deployment (CD) | **Described only:** needs a Databricks workspace with credits and a service principal secret in GitHub |
 | Branches and pull requests | **Described only:** not introduced, see [Branches](#branches) |
 | ADF | Changed in ADF Studio, JSON exported by hand to `adf/` |
@@ -21,7 +21,8 @@ developer (local)            GitHub                         Databricks / ADF
 -----------------            ------                         ----------------
 change code
 run pytest locally  ──push──► main ──► GitHub Actions:      Git folder: Pull main (by hand)
-(whole suite, with data/)              pytest (fast set)    Jobs: created in the UI, YAML copy in orchestration/
+(whole suite, with data/)              pytest (fast set,    Jobs: created in the UI so far; from now on
+                                       incl. the bundle)          `databricks bundle deploy` (resources/jobs/)
                                        ✓ / ✗ on the commit  ADF: changed in ADF Studio, JSON copy in adf/
 ```
 
@@ -31,8 +32,10 @@ run pytest locally  ──push──► main ──► GitHub Actions:      Git 
   Python 3.14, the pinned packages from `requirements.txt`, `python -m pytest`. No secrets; it does not touch Azure or
   Databricks. The source files in `data/` are not in the repository, so the tests that need them are skipped in CI
   (258 passed, 46 skipped, ~6 minutes); the whole suite with the data runs locally before a commit.
-- **Jobs and ADF pipelines** are created by hand in the UIs. The YAML in `orchestration/` and the JSON in `adf/` are
-  copies (documentation), not what creates the resources.
+- **Jobs:** until now created by hand in the Databricks UI. Their definitions are now a Databricks Asset Bundle
+  (`databricks.yml` + `resources/jobs/`), ready to be deployed with one command; the first deploy waits for a
+  workspace with credits (see [Databricks Asset Bundle](#databricks-asset-bundle)).
+- **ADF pipelines** are created in ADF Studio; the JSON in `adf/` is a copy (documentation).
 
 ## Branches
 
@@ -63,78 +66,105 @@ Two environments, the standard minimum. With a Databricks Asset Bundle they are 
 |---|---|---|
 | Purpose | try a change before it reaches production | the daily pipeline for the analysts |
 | Who deploys | the developer, from the terminal | CI/CD after a merge to `main` (service principal) |
-| DAB mode | `mode: development`: resource names get a prefix (`[dev <user>] gold`), runs are paused, files in the user's folder | `mode: production`: real names, files in a shared folder, permissions |
+| DAB mode | `mode: development`: resource names get a prefix (`[dev <user>] gold`), schedules paused, files in the user's folder | `mode: production`: real names, files in a shared folder |
 | Data | `dev_mode = true`: samples, `*_dev` tables | `dev_mode = false`: full data |
 | Start | by hand | ADF `pl_daily_master`, daily at 02:00 |
-| Permissions | the developer | the service principal runs the Jobs; developers can view |
+| Permissions | the developer | in a team: the service principal runs the Jobs, developers can view (not possible here, see below) |
+| E-mail on a failed `silver_dq` | no | yes (`alert_email`, given at deploy time) |
 
 In a real setup each environment would also have its own storage (or at least its own containers or schemas) and
 ideally its own workspace, so a dev run can never overwrite production tables. In this project there is one
 workspace and one storage account; the `*_dev` tables are the separation.
 
-## Databricks Asset Bundles
+## Databricks Asset Bundle
 
 A bundle describes Databricks resources (Jobs, their tasks, parameters, cluster, permissions) as YAML in the
-repository and deploys them with the Databricks CLI, which calls the Databricks REST API:
+repository and deploys them with the Databricks CLI, which calls the Databricks REST API. The Jobs stop being made by
+hand in the UI: the YAML becomes the source of truth, a deleted or changed Job is restored by one deploy, and dev and
+prod are the same definition with different settings.
 
 ```
-databricks.yml                 # the bundle: name, include, variables, targets (dev, prod)
-resources/jobs/*.yml           # one file per Job (today: orchestration/databricks_job_*.yml)
-notebooks/                     # the code the Jobs run, uploaded by the deploy
+databricks.yml                 # the bundle: name, include, sync, variables, targets dev and prod
+resources/jobs/                # one file per Job: silver_vehicle_listings, silver_service_events,
+                               # silver_exchange_rates, silver_dq, gold
+notebooks/                     # the code the Jobs run, uploaded by the deploy (sync excludes everything else)
+tests/test_bundle.py           # checks of the bundle without a workspace (run in CI)
+tests/bundle/databricks_bundle_schema.json   # official schema, `databricks bundle schema` (CLI v1.28.0)
 ```
 
-```yaml
-# databricks.yml (outline)
-bundle:
-  name: used_cars_pipeline
+The Job files were exported from the UI ("View as code") and were already in the bundle format; moving them from
+`orchestration/` to `resources/jobs/` changed only three things: notebook paths relative to the new folder, the
+fixed cluster id → `${var.cluster_id}`, the `dev_mode` default → `${var.dev_mode}`.
 
-include:
-  - resources/jobs/*.yml
+**Variables** (`databricks.yml`):
 
-variables:
-  dev_mode:
-    default: "true"
+| Variable | Value | Why |
+|---|---|---|
+| `cluster_id` | `lookup: cluster: used-cars-cluster` | the CLI finds the cluster id by name at deploy time; no id in the code |
+| `dev_mode` | `"true"` in dev, `"false"` in prod | default of the `dev_mode` Job parameter (samples vs full data) |
+| `alert_email` | no default; prod: `BUNDLE_VAR_alert_email=<address>` | the e-mail of a failed `silver_dq` run is set only in the prod target and the address is never in git |
 
-targets:
-  dev:
-    mode: development
-    default: true
-    workspace:
-      host: https://adb-<workspace-id>.azuredatabricks.net
-  prod:
-    mode: production
-    workspace:
-      host: https://adb-<workspace-id>.azuredatabricks.net
-      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
-    variables:
-      dev_mode: "false"
-    run_as:
-      service_principal_name: <application id of sp-used-cars-pipeline>
-    permissions:
-      - level: CAN_VIEW
-        group_name: users
-```
+The workspace host is not in the file: the CLI takes it from `databricks auth login` (or `DATABRICKS_HOST`).
 
-Commands:
+**Deliberate differences from a textbook prod target:**
+
+- **No `run_as` service principal:** `used-cars-cluster` is a dedicated (single user) cluster; it rejects other
+  identities (the ADF managed identity got `Single-user check failed`). The Jobs run as their owner, as today. With a
+  job cluster or a shared cluster, prod would run as `sp-used-cars-pipeline`.
+- **No `permissions` section:** the workspace is Standard tier, which has no access control on Jobs.
+- **No schedule:** ADF (`pl_daily_master`) starts the Jobs every day, so the bundle has no `schedule`/trigger.
+
+### Commands
 
 ```bash
-databricks auth login --host https://adb-<workspace-id>.azuredatabricks.net   # U2M: the developer logs in in the browser
-databricks bundle validate -t dev      # checks the YAML and the paths
-databricks bundle deploy -t dev        # creates or updates the Jobs and uploads the notebooks
-databricks bundle run -t dev gold      # starts a Job
-databricks bundle deploy -t prod       # production (normally only from CD)
+databricks auth login --host https://<workspace URL>     # once, U2M: log in in the browser
+databricks bundle validate -t dev                          # checks the bundle against the workspace
+databricks bundle deploy -t dev                            # "[dev <user>] gold", ... in the user's folder
+databricks bundle run -t dev gold                          # starts a dev Job (samples, *_dev tables)
+databricks bundle destroy -t dev                           # removes the dev copies again
+```
+
+**First prod deploy: bind the existing Jobs.** ADF calls the Jobs by ID. A plain prod deploy would create five new
+Jobs with new IDs, and ADF would keep starting the old ones. Binding attaches the existing Jobs to the bundle, so the
+deploy updates them in place:
+
+| Job (resource key) | Job ID (called by `pl_daily_master`) |
+|---|---|
+| `silver_vehicle_listings` | 145364358563181 |
+| `silver_service_events` | 1000309404951239 |
+| `silver_exchange_rates` | 337789193702772 |
+| `silver_dq` | 363052312939361 |
+| `gold` | 626529156910056 |
+
+```bash
+databricks bundle deployment bind silver_vehicle_listings 145364358563181 -t prod
+# ... the same for the other four
+BUNDLE_VAR_alert_email=<address> databricks bundle deploy -t prod
 ```
 
 The deploy is incremental: `.databricks/` (gitignored) keeps a snapshot of the last deploy and only changed files are
-uploaded.
+uploaded. After the switch the Databricks Git folder is no longer needed for the Jobs: the deploy uploads the
+notebooks.
 
-**What changes compared with today:** the Jobs stop being made by hand in the UI. The YAML in the repository becomes
-the source of truth; a deleted or changed Job is restored by one deploy; dev and prod are the same definition with
-different settings. The Job files in `orchestration/` were exported from the UI ("View as code") and already use the
-bundle format (`resources: jobs: ...`, notebook paths relative to the file), so they move to `resources/jobs/`
-almost unchanged; the fixed cluster id and `dev_mode` default become variables per target.
+### What is checked without a workspace
 
-The Databricks Git folder is then no longer needed for running the Jobs: the deploy uploads the notebooks.
+`tests/test_bundle.py` (pure Python, under a second, part of the fast set and of CI):
+
+- every bundle file against the **official JSON schema** (generated offline with `databricks bundle schema`): wrong
+  key names, wrong structure, wrong types;
+- targets `dev`/`prod` with the right `mode` and `dev_mode`, the cluster lookup, no host, `alert_email` without a
+  value in git (the schema itself allows any `mode` string and extra top-level keys, so these are checked by name);
+- every `notebook_path` points to an existing Databricks notebook, every task uses `${var.cluster_id}`;
+- every `depends_on` points to a task of the same Job and the task graph has no cycle;
+- every Job has `dev_mode` and `ingestion_date`, and every Job parameter is a widget of one of its notebooks;
+- every `${var.x}` is declared; no cluster id or e-mail address is written in the bundle;
+- the bundle Jobs are exactly the Jobs the ADF master starts, and ADF passes only parameters the Jobs have.
+
+Each check was proven by breaking the files on purpose (wrong path, unknown dependency, parameter typo, wrong key,
+wrong mode, undeclared variable): the tests failed every time.
+
+Not checkable without a workspace: that the cluster `used-cars-cluster` exists, the login, and the deploy itself.
+`databricks bundle validate -t dev` without a login reads the bundle and stops at authentication (2026-12-02).
 
 ## The whole flow (CI/CD)
 
@@ -180,7 +210,8 @@ jobs:
 - **M2M (machine to machine):** CD deploys to `prod` as the service principal `sp-used-cars-pipeline`, not as a
   person. Its client id, tenant id and secret are GitHub Secrets (or, better, GitHub OIDC federated credentials, which
   need no secret at all). Nothing is stored in the repository, the same rule as Key Vault for the pipeline itself.
-- The Jobs in `prod` run as the service principal (`run_as`), so they do not stop working when a person leaves.
+- In a team the Jobs in `prod` run as the service principal (`run_as`), so they do not stop working when a person
+  leaves; here not possible with the dedicated cluster (see above).
 
 ## ADF
 
@@ -198,10 +229,8 @@ Git integration was deferred to keep the setup simple.
 
 ## What would be added next
 
-1. The bundle: `databricks.yml` with `dev`/`prod`, the Jobs moved from `orchestration/` to `resources/jobs/`, and a
-   pytest test that checks it (every notebook path exists, task dependencies point to existing tasks), so CI checks
-   the bundle without a workspace.
-2. When a workspace with credits exists: `databricks bundle validate` and `deploy -t dev`, then the CD workflow with
-   the service principal.
+1. When a workspace with credits exists: `databricks bundle validate -t dev`, `deploy -t dev`, `run -t dev gold`;
+   then bind the five Jobs and deploy to prod; run `pl_daily_master` once to confirm ADF still starts them.
+2. Then the CD workflow above (with the service principal) and `databricks bundle validate` in CI.
 3. With more than one developer: branch protection on `main` with the required CI check.
 4. ADF Git integration instead of the manual export.

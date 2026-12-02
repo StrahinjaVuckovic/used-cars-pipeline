@@ -106,7 +106,7 @@ Bronze ExchangeRates/ingestion_date=… (≥ watermark) ──►  05 (MERGE)  �
   or if they come from different ingestion dates (otherwise the table would mix two days). Then it unions the
   sources, maps the brands and checks that `vehicle_id` is unique across all sources.
 - The vehicle notebooks run as the Databricks Job `silver_vehicle_listings`
-  (`orchestration/databricks_job_silver_vehicle_listings.yml`): `validate_landing_and_bronze` (01,
+  (`resources/jobs/silver_vehicle_listings.yml`): `validate_landing_and_bronze` (01,
   `sources=vehicle_listings`) first, then the four `stage_<source>_source` tasks and `brand_lookup` (02) in
   parallel; `vehicle_listings` (03) runs only when all five tasks succeeded. The service book runs as the Job
   `silver_service_events` (01 with `sources=service_book` → 04).

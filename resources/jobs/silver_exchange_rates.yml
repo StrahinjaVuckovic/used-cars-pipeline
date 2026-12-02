@@ -1,7 +1,8 @@
 # Databricks Job "silver_exchange_rates": exchange rate history and the priced listings view.
 #
-# Same format as databricks_job_silver_vehicle_listings.yml (Databricks Asset Bundle, "View as code" in the UI),
-# with notebook paths relative to this file instead of the personal workspace Git folder.
+# Part of the Databricks Asset Bundle (databricks.yml): `databricks bundle deploy -t dev|prod` creates or updates
+# this Job. Exported from the Databricks UI ("View as code"); the cluster id and the dev_mode default are bundle
+# variables, the notebook paths are relative to this file.
 #
 # Task graph:
 #   exchange_rates (05: Bronze ExchangeRates partitions from the watermark on -> MERGE into silver/exchange_rates)
@@ -20,15 +21,15 @@ resources:
       tasks:
         - task_key: exchange_rates
           notebook_task:
-            notebook_path: ../notebooks/05_silver_exchange_rates
-          existing_cluster_id: 1102-161746-o0vfiwmq
+            notebook_path: ../../notebooks/05_silver_exchange_rates
+          existing_cluster_id: ${var.cluster_id}
 
         - task_key: vehicle_listings_priced
           depends_on:
             - task_key: exchange_rates
           notebook_task:
-            notebook_path: ../notebooks/06_silver_vehicle_listings_priced
-          existing_cluster_id: 1102-161746-o0vfiwmq
+            notebook_path: ../../notebooks/06_silver_vehicle_listings_priced
+          existing_cluster_id: ${var.cluster_id}
 
       # A run started while another is active waits in the queue instead of running in parallel.
       queue:
@@ -36,7 +37,7 @@ resources:
 
       parameters:
         - name: dev_mode
-          default: "false"
+          default: ${var.dev_mode}   # "true" in the dev target, "false" in prod
         - name: ingestion_date
           default: latest
         # incremental (daily, MERGE of the new Bronze partitions) or full (by hand: backfill / rebuild).

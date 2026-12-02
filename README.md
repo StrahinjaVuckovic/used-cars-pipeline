@@ -119,7 +119,8 @@ notebooks/              Databricks notebooks (source format), numbered in execut
                         DQ rules of both demo flows
   utils/                shared helpers (cleaning, data quality, Delta writes, Gold keys and weights)
   profiling/            read-only profiling notebooks behind the cleaning rules and the score
-orchestration/          Databricks Job definitions (YAML, "View as code" format)
+databricks.yml          Databricks Asset Bundle: the Jobs as code, dev and prod targets
+resources/jobs/         the five Databricks Jobs (bundle resources, exported from the UI)
 tests/                  pytest suite that runs the notebooks locally on samples of the real files
 ```
 
@@ -192,7 +193,8 @@ by hand (Actions tab → Tests → Run workflow): Ubuntu, Java 17, Python 3.14, 
 
 The source files in `data/` are not in the repository, so in CI the tests that need them are **skipped** (pytest
 prints the reason); the tests on synthetic data run there: the incremental file load, the CDC pipeline and
-simulator, the configuration and the pure helper functions. The whole suite with the data still runs locally before
+simulator, the configuration, the pure helper functions and the Databricks Asset Bundle (`tests/test_bundle.py`:
+official schema, notebook paths, task graph, parameters). The whole suite with the data still runs locally before
 a commit. The workflow uses no secrets and does not touch Azure or Databricks.
 
 Branches, environments (dev/prod), Databricks Asset Bundles and how deployment (CD) would work:

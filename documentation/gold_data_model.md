@@ -8,7 +8,7 @@ and analyst-friendly names in Unity Catalog.
   diagram (dimensions blue, facts orange). It must list the same columns as `GOLD_COLUMNS` in
   `notebooks/utils/gold_helpers.py` (checked by `tests/test_gold.py`).
 - Notebooks: `07_gold_dim_*` (dimensions), `08_gold_fact_*` (facts), `08_gold_views` (views), shared code in
-  `notebooks/utils/gold_helpers.py`. Job: `orchestration/databricks_job_gold.yml`.
+  `notebooks/utils/gold_helpers.py`. Job: `resources/jobs/gold.yml`.
 - The Reliability Score (`fact_vehicle_reliability`, notebook `09_gold_fact_vehicle_reliability`) has its own
   document: [`reliability_score.md`](reliability_score.md) (profiling, algorithm, weights, examples).
 

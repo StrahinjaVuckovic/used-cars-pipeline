@@ -4,4 +4,6 @@ pyspark==4.1.4
 delta-spark==4.1.0
 pandas==3.1.0
 pytest==9.2.0
+pyyaml==6.0.4        # tests/test_bundle.py: reads the Databricks Asset Bundle
+jsonschema==4.26.0   # tests/test_bundle.py: checks it against the official bundle schema
 -r cdc/requirements.txt

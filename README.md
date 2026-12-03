@@ -101,7 +101,8 @@ The demo tables can be queried with SQL in DBeaver through DuckDB (`sql/duckdb_l
 ## Repository structure
 
 ```
-.github/workflows/      tests.yml: CI, the fast test set on every push to main
+.github/workflows/      tests.yml: CI, the fast test set; terraform.yml: fmt + validate of terraform/
+terraform/              the Azure platform as code (Terraform; written, not applied): see documentation/terraform.md
 adf/                    ADF pipelines, linked services, datasets and trigger (JSON exported from ADF Studio)
 cdc/                    CDC demo: PostgreSQL source (Docker), change simulator, WAL reader, local runner
 incremental/            incremental file load demo: original file in five days, local runner and checks
@@ -198,7 +199,8 @@ official schema, notebook paths, task graph, parameters). The whole suite with t
 a commit. The workflow uses no secrets and does not touch Azure or Databricks.
 
 Branches, environments (dev/prod), Databricks Asset Bundles and how deployment (CD) would work:
-[`documentation/cicd.md`](documentation/cicd.md).
+[`documentation/cicd.md`](documentation/cicd.md). The Azure platform as Terraform code (written and validated, not
+applied: no subscription): [`documentation/terraform.md`](documentation/terraform.md).
 
 ## Open points
 

@@ -1,0 +1,34 @@
+# Checks of the Terraform code (terraform/) without an Azure login: formatting and validation. `terraform validate`
+# downloads the providers and checks the syntax, the resource arguments and the references between resources; it
+# does not contact Azure, so no secrets are needed. `plan`/`apply` need a subscription (see documentation/terraform.md).
+name: Terraform
+
+on:
+  push:
+    branches: [main]
+    paths: ["terraform/**", ".github/workflows/terraform.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["terraform/**", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Formatting
+        run: terraform fmt -check -recursive
+
+      - name: Download the providers (no backend, no Azure login)
+        run: terraform init -backend=false -input=false
+
+      - name: Validate
+        run: terraform validate

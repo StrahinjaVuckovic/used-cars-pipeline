@@ -13,6 +13,7 @@ CI/CD, branching, environments and Databricks Asset Bundles (DAB).
 | Automated deployment (CD) | **Described only:** needs a Databricks workspace with credits and a service principal secret in GitHub |
 | Branches and pull requests | **Described only:** not introduced, see [Branches](#branches) |
 | ADF | Changed in ADF Studio, JSON exported by hand to `adf/` |
+| Infrastructure as Code (Terraform) | **Written, not applied** (no subscription): the Azure platform in `terraform/`, checked by `terraform validate` in CI; see [terraform.md](terraform.md) |
 
 ## How it works now
 

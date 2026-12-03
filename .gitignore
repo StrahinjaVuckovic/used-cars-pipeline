@@ -12,3 +12,9 @@ FourthSourceSystem*
 cdc_data/
 incremental_data/
 .databricks/
+# Terraform: provider downloads and state (the state can contain secrets); .terraform.lock.hcl IS committed
+terraform/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
